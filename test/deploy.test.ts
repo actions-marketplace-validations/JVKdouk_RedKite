@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import config from "./deployment.js";
-import type { Deployment } from "../src/index.js";
+import type { Deployment, Log } from "../src/index.js";
 import {
   bitwarden,
   deploy,
+  tag,
   fingerprintOf,
   migrate,
   plannedServices,
@@ -200,20 +201,64 @@ describe("deploy", () => {
     assert.deepEqual(host.commands, [], "and the host is untouched");
   });
 
-  it("refuses a migration that goes through anything but the deploy host", async () => {
-    const elsewhere: Deployment = {
-      ...config,
-      steps: [
-        migrate({
-          app: "backend",
-          command: "yarn db:migrate",
-          through: "ubuntu@nowhere",
-        }),
-      ],
+  // A step in an environment file is at an ordinary point, so it replaces the
+  // deployment's there. Only the command the host was given can show which ran
+  it("runs the environment's migration in place of the deployment's", async () => {
+    const environments = config.environments ?? {};
+    const host = fakeHost({ existing: [back.container] });
+    for (const [container, body] of Object.entries(HEALTHY)) host.respond(container, body);
+
+    const own = migrate({ app: "backend", command: "yarn db:migrate:staging" });
+
+    await deploy({
+      config: {
+        ...config,
+        environments: { ...environments, staging: { ...environments["staging"]!, steps: [own] } },
+      },
+      environment: "staging",
+      host: host.host,
+      secrets,
+      health: { sleep: async () => {} },
+    });
+
+    const migrations = host.commands.filter((c) => c.includes("yarn db:migrate"));
+
+    assert.equal(migrations.length, 1, "one migration, not the shared one as well");
+    assert.match(migrations[0]!, /yarn db:migrate:staging$/);
+  });
+
+  // The file the container is created from is what the running process sees,
+  // so this is where another environment's item would do its damage
+  it("hands the container the environment's own item, and never another's", async () => {
+    const environments = config.environments ?? {};
+    const host = fakeHost({ existing: [back.container] });
+    for (const [container, body] of Object.entries(HEALTHY)) host.respond(container, body);
+
+    const read = async (id: string) => {
+      if (id === "staging-only") return "FROM=staging\n";
+      if (id === "production-only") return "FROM=production\n";
+      return "DATABASE_URL=postgres://user:pw@db.internal:5432/app\n";
     };
 
-    const host = await refuses(elsewhere, /ubuntu@nowhere/);
-    assert.deepEqual(host.commands, [], "and nothing on the host was touched");
+    await deploy({
+      config: {
+        ...config,
+        environments: {
+          ...environments,
+          staging: { ...environments["staging"]!, secrets: { backend: bitwarden.item("staging-only") } },
+          production: { ...environments["production"]!, secrets: { backend: bitwarden.item("production-only") } },
+        },
+      },
+      environment: "staging",
+      host: host.host,
+      secrets: { bitwarden: { read } },
+      health: { sleep: async () => {} },
+    });
+
+    const written = host.files.get("apps/backend/env") ?? "";
+
+    assert.match(written, /^FROM=staging$/m);
+    assert.doesNotMatch(written, /production/);
   });
 
   // Nothing in a config says an app needs a builder. Every app keeps one, so a
@@ -451,5 +496,224 @@ describe("a service with secrets", () => {
     const create = host.commands.find((c) => c.includes("--name acme-staging-postgres"))!;
 
     assert.match(create, /-v acme-staging-postgres-data:\/var\/lib\/postgresql\/data/);
+  });
+});
+
+// Every step and everything said under it, in order, so a test can say what a
+// person watching would have seen
+function recorded() {
+  const events: string[] = [];
+  const say = (event: string) => {
+    events.push(event);
+  };
+
+  const log = Object.assign((message: string) => say(`info ${message}`), {
+    warn: (message: string) => say(`warn ${message}`),
+    fail: (message: string) => say(`fail ${message}`),
+    done: (message: string) => say(`done ${message}`),
+    step: (label: string) => {
+      say(`step ${label}`);
+
+      return {
+        detail: (message: string) => say(`${label} · ${message}`),
+        line: (message: string) => say(`${label} | ${message}`),
+        done: (message?: string) => say(`${label} done ${message ?? ""}`),
+        fail: (message: string) => say(`${label} failed ${message}`),
+      };
+    },
+  }) satisfies Log;
+
+  return { log, events };
+}
+
+// A clone is where a wrong branch or an unreachable repository shows. Folded
+// into the build, it scrolled past without saying what it fetched
+describe("cloning each app", () => {
+  async function deployWith(options: { config?: Deployment; refuse?: string } = {}) {
+    const host = fakeHost({ existing: [back.container] });
+    for (const [container, body] of Object.entries(HEALTHY)) host.respond(container, body);
+    if (options.refuse) host.refuse(options.refuse);
+
+    const { log, events } = recorded();
+
+    try {
+      await deploy({
+        config: options.config ?? config,
+        environment: "staging",
+        host: host.host,
+        secrets,
+        log,
+        health: { sleep: async () => {} },
+      });
+
+      return { events, host, error: undefined };
+    } catch (error) {
+      return { events, host, error };
+    }
+  }
+
+  const withBackend = (change: (app: Deployment["apps"][number]) => Deployment["apps"][number]) => ({
+    ...config,
+    apps: config.apps.map((app) => (app.name === "backend" ? change(app) : app)),
+  });
+
+  it("clones each app as a step of its own, before building it", async () => {
+    const { events } = await deployWith();
+
+    for (const name of ["frontend", "backend"]) {
+      const cloning = events.indexOf(`step Cloning ${name}`);
+      const building = events.indexOf(`step Building ${name}`);
+
+      assert.ok(cloning >= 0, `a step for cloning ${name}`);
+      assert.ok(cloning < building, `and it comes before ${name} builds`);
+    }
+  });
+
+  it("says which repository and which branch it is cloning, as it starts", async () => {
+    const { events } = await deployWith();
+
+    assert.ok(
+      events.includes(`Cloning backend · ${tag("GH")} acme/backend staging`),
+      events.filter((event) => event.startsWith("Cloning backend")).join("\n"),
+    );
+  });
+
+  it("ends the step with the commit it landed on", async () => {
+    const { events } = await deployWith();
+
+    assert.ok(
+      events.includes(`Cloning backend done ${tag("GH")} acme/backend staging -> abc1234`),
+    );
+  });
+
+  it("names a pinned tag rather than the environment's branch", async () => {
+    const { events } = await deployWith({ config: withBackend((app) => ({ ...app, tag: "v1.2.3" })) });
+
+    assert.ok(events.includes(`Cloning backend · ${tag("GH")} acme/backend tag v1.2.3`));
+  });
+
+  it("fails the clone, not the build, when the repository cannot be fetched", async () => {
+    const { events, error } = await deployWith({
+      refuse: "clone --mirror 'git@github.com:acme/backend.git'",
+    });
+
+    assert.ok(error, "the run stops");
+    assert.ok(
+      events.includes(`Cloning backend failed backend could not clone ${tag("GH")} acme/backend staging`),
+    );
+    assert.ok(!events.includes("step Building backend"), "and never starts building it");
+  });
+
+  it("clones once, and the build does not fetch it again", async () => {
+    const { host } = await deployWith();
+    const mirrors = host.commands.filter((command) => command.includes("clone --mirror 'git@github.com:acme/backend.git'"));
+
+    assert.equal(mirrors.length, 1);
+  });
+
+  it("reads a directory without a clone step, since nothing is cloned", async () => {
+    const { events } = await deployWith({
+      config: withBackend((app) => ({ ...app, repo: undefined, path: "/srv/backend" })),
+    });
+
+    assert.ok(!events.includes("step Cloning backend"));
+    assert.ok(events.includes("step Building backend"));
+  });
+});
+
+// A container that fails its check is renamed out of the way by the revert, and
+// the live name goes back to the release before it. What it printed on the way
+// down is the reason it failed, and nothing else was keeping it
+describe("when a health check fails", () => {
+  const BACK_LOGS = [
+    "2026-09-14T10:00:01.000Z Listening on 3001",
+    "2026-09-14T10:00:02.000Z TypeError: Cannot read properties of undefined (reading 'url')",
+  ].join("\n");
+
+  async function failing(options: { bodies?: Record<string, string>; refuse?: string } = {}) {
+    const host = fakeHost({ existing: [back.container] });
+    const bodies = options.bodies ?? { ...HEALTHY, [back.container]: '{"status":"down"}' };
+
+    for (const [container, body] of Object.entries(bodies)) host.respond(container, body);
+    host.logs(back.container, BACK_LOGS);
+    host.logs(front.container, "2026-09-14T10:00:01.000Z ready on 3000");
+    if (options.refuse) host.refuse(options.refuse);
+
+    const { log, events } = recorded();
+
+    const result = await deploy({
+      config,
+      environment: "staging",
+      host: host.host,
+      secrets,
+      log,
+      health: { sleep: async () => {} },
+    });
+
+    return { result, events, host };
+  }
+
+  it("checks each app on a step of its own, not beside the swap", async () => {
+    const { events } = await failing();
+
+    assert.ok(events.includes("step Health check of backend"));
+    assert.ok(events.includes("step Health check of frontend"));
+    assert.ok(events.includes(`Health check of backend failed ${back.container} unhealthy after 10 attempts`));
+    assert.ok(events.includes(`Health check of frontend done ${front.container} healthy after 1 attempt`));
+
+    assert.ok(
+      !events.some((event) => /^(done|warn|fail) /.test(event) && /healthy after|not healthy yet/.test(event)),
+      "nothing about a single check is said outside its step",
+    );
+  });
+
+  it("writes out what every new container printed", async () => {
+    const { events } = await failing();
+
+    assert.ok(events.includes(`Logs of backend | ${BACK_LOGS.split("\n")[1]}`));
+    assert.ok(events.includes("Logs of frontend | 2026-09-14T10:00:01.000Z ready on 3000"));
+  });
+
+  it("reads them before the revert gives the live name back to the old release", async () => {
+    const { host } = await failing();
+
+    const read = host.commands.findIndex((c) => c.startsWith("container logs") && c.includes(back.container));
+    const renamed = host.commands.findIndex((c) => c === `container rename ${back.container} ${back.failed}`);
+
+    assert.ok(read >= 0, "the logs were read");
+    assert.ok(renamed >= 0, "and the revert renamed it away");
+    assert.ok(read < renamed, "first");
+  });
+
+  it("marks the container that failed its check, and only that one", async () => {
+    const { events } = await failing();
+
+    assert.ok(
+      events.includes(`Logs of backend failed 2 lines from ${back.container}, which failed its health check`),
+    );
+    assert.ok(events.includes(`Logs of frontend done 1 lines from ${front.container}`));
+  });
+
+  it("asks for the last 200 lines of both streams, stamped", async () => {
+    const { host } = await failing();
+
+    assert.ok(
+      host.commands.includes(`container logs --tail 200 --timestamps ${back.container} 2>&1`),
+    );
+  });
+
+  it("reads nothing when every check passes", async () => {
+    const { host, events } = await failing({ bodies: HEALTHY });
+
+    assert.ok(!host.commands.some((c) => c.startsWith("container logs")));
+    assert.ok(!events.some((event) => event.startsWith("step Logs of")));
+  });
+
+  it("still reverts when the logs cannot be read", async () => {
+    const { result, events } = await failing({ refuse: "container logs" });
+
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.reverted.sort(), [back.container, front.container].sort());
+    assert.ok(events.some((event) => event.startsWith(`Logs of backend failed could not read the logs of ${back.container}`)));
   });
 });

@@ -185,6 +185,9 @@ Selected on the command line and threaded into every derived name.
 | `host.bastion` | `user@address` of the deploy host. Absent means this machine |
 | `extraHosts` | Hostname to address, added to every container beside the derived ones |
 | `buildOn` | `"host"` by default. `"local"` compiles here and ships the image |
+| `secrets` | App name to the items this environment reads, after the app's own |
+| `files` | App name to container path to item, laid over the app's own files |
+| `steps` | Steps for this environment alone, replacing the deployment's at the same point |
 
 Images are built on the deploy host, which is where they are needed and costs
 nothing to move them. A host too small to compile on can be told otherwise:
@@ -203,6 +206,70 @@ since there would be nothing to move.
 `extraHosts` is for something the apps must resolve that redkite does not run:
 a managed database, a legacy service, anything whose address is the thing that
 differs between staging and production.
+
+#### Secrets that differ between environments
+
+Staging and production usually read the same variables from different items. The
+item is named in the environment's file, beside everything else that differs,
+keyed by the app it belongs to:
+
+```ts
+// redkite.production.config.ts
+export default defineEnvironment({
+  branch: "main",
+  subnet: "10.20.0",
+  publicPort: 80,
+  host: { bastion: "deploy@acme.example" },
+
+  secrets: {
+    frontend: bitwarden.item("..."),
+    backend: bitwarden.item("..."),
+  },
+
+  files: {
+    backend: { "/app/service-account.json": bitwarden.item("...") },
+  },
+});
+```
+
+An environment's refs are read after the app's own, and refs merge in order with
+the later key winning. So the deployment can hold what every environment shares,
+or nothing at all, and each environment lays its own item over it. `files` merge
+by path: a path the environment names replaces the app's, and every other file
+stays.
+
+An environment file does not import the deployment, so an app name in it cannot
+be checked when it compiles. One that names no app is refused when the run
+starts, before a connection or a vault is opened, and `plan` refuses it too.
+
+The ids are pointers, not credentials. What keeps staging from reading
+production is the token: give each environment its own `BW_KEY` in
+`.env.<environment>.deploy`, or its own GitHub environment in CI, scoped in
+Secrets Manager to that environment's project.
+
+#### Steps that differ between environments
+
+A migration that reaches a managed database from the host in production and a
+service on the deployment network in staging is the same step with different
+settings. The deployment holds the one most environments share, and an
+environment that differs puts its own at the same point:
+
+```ts
+// redkite.config.ts
+steps: [migrate({ app: "backend", command: "yarn db:migrate" })],
+
+// redkite.staging.config.ts
+steps: [migrate({ app: "backend", command: "yarn db:migrate", network: "deployment" })],
+```
+
+A step at a point the deployment already fills replaces it for that environment,
+where it stood. It is the rule redkite's own four already follow, applied one
+level down. A step only the environment has runs ahead of the deployment's at
+the same slot, the way a plugin's does.
+
+Two steps at one point in one environment file are refused when the file is
+defined, and so is a step landing on a point a plugin already fills. `plan`
+prints the pipeline the environment will actually run.
 
 ```ts
 extraHosts: { "db.internal": "10.55.0.250" },
@@ -264,7 +331,7 @@ sits beside the deployment is refused too: it comes from one place or the other.
 | `build` | How the repository becomes an image. See presets below |
 | `dir` | Where the app sits in the repository, when it is not the whole of it |
 | `health` | Probed on the container itself, not through the proxy |
-| `secrets` | One ref or several, merged in order, written to `.env` in the image |
+| `secrets` | One ref or several, merged in order, handed to the container as its environment |
 | `files` | Container path to the item whose contents land there |
 | `volumes` | Volume name to container path, for state that outlives a deploy |
 
@@ -289,6 +356,26 @@ failure says which kind was missing: *"acme/backend has no tag v9"*.
 
 An environment can only say `branch`. A tag or a commit is a claim about one
 repository, and an environment spans every app in the deployment.
+
+Each app is cloned as a step of its own, ahead of its build. It says the
+repository and what it is fetching as it starts, and says them again with the
+commit it landed on when it ends, so the row keeps them after the step's
+progress has moved on:
+
+```
+✔ Cloning backend: [GH] acme/backend staging -> 64ae9f1 (2s)
+✔ Building backend: 64ae9f1 (1m12s)
+```
+
+A repository on GitHub is named by its path, with a blue `GH` label with rounded
+ends in place of the host; anywhere without colour, a CI log or a crash log, the
+label is written `[GH]`. The `.git` is dropped. A branch goes by its name alone,
+and a pin says which kind it is: `tag v1.2.3`, `commit 9f2b4c1`.
+
+A repository that cannot be reached, or a branch it does not have, fails that
+step rather than the build, and gets a file of its own in the crash log. An app
+built from a directory is read where it is rather than cloned, so it has no
+such step.
 
 ### Building from a directory
 
@@ -484,15 +571,62 @@ proxy: nginx({
 `server` lines go inside the server block above the locations, `location` lines
 inside every location. Both are written as nginx sees them, semicolons and all.
 
+`locations` is for one app's location alone, keyed by the app's name:
+
+```ts
+proxy: nginx({
+  location: ["proxy_buffering off;"],
+  locations: {
+    backend: ["proxy_read_timeout 300s;", "proxy_buffering on;"],
+  },
+}),
+```
+
+Those lines come after the ones every location gets, so `proxy_buffering on;`
+replaces `off` in the backend's location and the frontend's keeps `off`. A name
+that is not one of the deployment's apps is refused, and so is `proxy_pass` in
+any location: where a location sends a request is its app's route.
+
+#### Logging
+
+Without `logs`, nginx logs the way its image does, to the container's own output.
+`logs` says where instead, or that there is nothing to log:
+
+```ts
+proxy: nginx({
+  logs: { directory: "/var/log/acme", errors: "warn" },
+}),
+```
+
+| `logs` | What nginx writes |
+| --- | --- |
+| absent | Whatever the image does, which for `nginx:stable` is `docker logs` |
+| `false` | No access log, and errors nowhere: `error_log` has no off, so they go to `/dev/null` at `emerg` |
+| `{}` | Access and errors on the container's output, stated rather than left to the image |
+| `{ directory }` | Files in that directory on the deploy host |
+
+`directory` is mounted where nginx writes, and each environment writes files of
+its own into it, `staging.access.log` and `staging.error.log`, so two
+environments on one host can share it. It has to be an absolute path: docker
+reads anything else as the name of a volume. `access: false` turns off only the
+access log. `errors` is how severe something has to be to reach the error log,
+`error` unless it says otherwise.
+
+The logging lines go at the top of the server block, so an `access_log` written
+in `server` still replaces them, and an `access_log off;` in one app's
+`locations` quiets just that route. Changing any of it recreates the proxy
+container on the next deploy, since the mount and the config are what it was
+created from.
+
 **A line replaces rather than repeats.** nginx refuses a second
 `proxy_read_timeout` outright instead of letting the later one win, so
 `proxy_read_timeout 300s;` takes the place of the 30s redkite would have set. A
 header keeps its own name as part of that, so `proxy_set_header Host $host;`
 replaces only the Host header and leaves the other three alone.
 
-The upstreams, the location per route, the failover and `listen` stay derived.
-A `listen` in the server block is refused: the published port maps onto the one
-inside the container, so only one side of that may say it.
+The upstreams, the location per route, the failover, `listen` and `proxy_pass`
+stay derived. A `listen` in the server block is refused: the published port maps
+onto the one inside the container, so only one side of that may say it.
 
 ### Services
 
@@ -546,12 +680,13 @@ registered before `bitwarden.item()` resolves to anything. A deployment that
 names a provider nothing registers is refused before it builds, rather than
 reaching for a vault by name.
 
-It unlocks with `BW_KEY`, a session obtained elsewhere, and falls back to
-`BW_CLIENT_ID`, `BW_CLIENT_SECRET` and `BW_PASSWORD` when that is not set. A
-config that would rather name its own variable passes the session in:
-`bitwarden({ secrets: process.env.MY_VAULT_SESSION })`. One that reads no
-secrets at all needs none of them: redkite only opens the stores your config
-actually names.
+By default it reads Bitwarden Secrets Manager, and `BW_KEY` is the access
+token. A config that would rather name its own variable passes the token in:
+`bitwarden({ secrets: process.env.MY_ACCESS_TOKEN })`. The password manager is
+`bitwarden({ secrets: false })`, where `BW_KEY` is a session from
+`bw unlock --raw`, with `BW_CLIENT_ID`, `BW_CLIENT_SECRET` and `BW_PASSWORD`
+used to obtain one when it is not set. One that reads no secrets at all needs
+none of them: redkite only opens the stores your config actually names.
 
 #### Where a secret is, and where it is not
 
@@ -702,24 +837,6 @@ there is nothing to set before a step can use it.
 A step naming an app the deployment does not have fails before the run starts
 rather than half way through it.
 
-#### Saying which machine the migration goes through
-
-A migration reaches its database through one particular machine, and the step
-runs on whatever host the environment deploys to. Naming that machine turns a
-move nobody rechecked into a refusal:
-
-```ts
-migrate({
-  app: "backend",
-  command: "yarn db:migrate",
-  through: "deploy@staging.acme.example",
-})
-```
-
-Deploy that environment to any other host and the run stops before it touches
-anything. It is optional, and a deployment that leaves it out simply runs the
-migration wherever it deploys.
-
 #### The network a step runs on
 
 A migration defaults to `host`: the deploy host's own network stack, which is
@@ -763,11 +880,9 @@ first, and they sit at `swap:before` so they run while the old containers are
 still serving.
 
 ```ts
-steps: [
-  // Above the migrate, because steps run in the order they are listed
-  rdsSnapshot({ instance: "acme-production", region: "eu-west-1" }),
-  migrate({ app: "backend", command: "yarn db:migrate" }),
-]
+// A plugin's steps run ahead of the deployment's, so this lands above the migrate
+plugins: [rdsSnapshot({ instance: "acme-production", region: "eu-west-1" })],
+steps: [migrate({ app: "backend", command: "yarn db:migrate" })],
 ```
 
 `rdsSnapshot` goes through the AWS CLI, which every runner already has with the
@@ -1124,6 +1239,58 @@ the CPU and disk it is using. Nothing will clean up after it but you.
 
 The sixth press leaves.
 
+### When a run fails
+
+A run that throws, or a deploy that reverts, leaves everything it said on disk:
+
+```
+/tmp/<project>/<environment>/crash-2026-09-14T10-22-05.123Z/
+  run.log
+  01-reading-the-bitwarden-vault.log
+  02-setup.log
+  03-building-frontend.log
+  04-building-backend.log
+  05-swap-before-migrate-backend.log
+```
+
+`run.log` holds what happened around the steps: the command, the version, the
+whole error chain with every stack in it, an index of the step files with how
+each ended, and every message and host command in the order they came. Host
+commands are kept whether or not `--verbose` showed them, since they are what a
+crash log is read for.
+
+Each step is a file of its own, numbered in the order the steps started, with
+what it was doing as it went and every line its commands printed. Every app
+builds as its own step, so one app's output is never read through another's.
+The view keeps only each step's tail and the terminal gets only the end of the
+error; these keep all of it. Every line is stamped from the start of the run,
+the same clock in every file.
+
+A health check that fails adds a step for each app, `Logs of <app>`, holding the
+last 200 lines its new container printed, both streams, with docker's own
+timestamps. They are read before the revert, because the revert gives the live
+name back to the previous release and anything asked after it would be that
+release's output. Every new container is read rather than only the one that
+failed, since a backend that never came up is often explained by what another
+app says it could not reach. The one that failed its check is marked failed,
+which puts its last lines on the screen when the run ends, and each has a file
+of its own here.
+
+The path is `/tmp` itself rather than `TMPDIR`, so it is where a person is told
+to look. The directories are `700` and the files `600`, because `/tmp` is shared
+and a build's output can say more than it meant to. A run somebody stopped is
+not a crash and writes nothing.
+
+A deployment that wants none of it says so:
+
+```ts
+export default defineDeployment({
+  project: "acme",
+  options: { crashLog: false },
+  // ...
+});
+```
+
 ## GitHub Actions
 
 There is a composite action in this repository. `verify` on a pull request,
@@ -1223,7 +1390,10 @@ with the agent forwarded.
 6. **Swap.** The running container moves to the retired address without being
    stopped and is renamed, and only then does the live address belong to the new
    one. Nginx keeps the retired container as a backup upstream.
-7. **Check.** Each app is probed on itself. One failure reverts all of them.
+7. **Check.** Each app is probed on itself, as a step of its own,
+   `Health check of <app>`, which says what the container answered on every
+   attempt. One failure reverts all of them, after writing out the last 200
+   lines every new container printed.
 8. **Cleanup.** Retired containers removed, superseded images reclaimed.
 
 A `verify` run walks the same list without steps 5 to 7. In their place it runs

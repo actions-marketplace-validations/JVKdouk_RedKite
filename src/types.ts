@@ -26,6 +26,16 @@ export type Environment = {
   // derives. For a database or a legacy service that has no DNS the apps can
   // use, and whose address is what differs between environments
   extraHosts?: Record<string, string>;
+  // App name to the items this environment reads, after the app's own. Which
+  // item is usually what differs between staging and production, and the rest
+  // of what differs already lives here
+  secrets?: Record<string, SecretRefs>;
+  // App name to container path to item, laid over the app's own files
+  files?: Record<string, Record<string, SecretRef>>;
+  // Steps for this environment alone. One at a point the deployment already
+  // fills replaces it here, where it stood. One only this environment has runs
+  // ahead of the deployment's, so a snapshot lands above the migration
+  steps?: AnyStep[];
 };
 
 // Where a step's container is attached. "host" is the deploy host's own stack,
@@ -82,6 +92,24 @@ export type ProxySpec = {
   // Lines put inside every location, below what redkite sets, so one of these
   // replaces a header rather than being replaced by it
   location?: string[];
+  // Lines for one app's location alone, keyed by the app's name. Below the lines
+  // every location gets, so one of these replaces those for that app only
+  locations?: Record<string, string[]>;
+  // Where the proxy writes what it logs, and whether it logs at all. Absent
+  // leaves it to the image, which writes to the container's own output
+  logs?: false | ProxyLogs;
+};
+
+export type ProxyLogs = {
+  // A directory on the deploy host, mounted where nginx writes its logs. Each
+  // environment writes files of its own into it. Absent keeps them on the
+  // container's output, where docker logs reads them
+  directory?: string;
+  // One line per request. On unless this says false
+  access?: boolean;
+  // How severe something has to be to reach the error log. nginx's own default
+  // is error
+  errors?: "debug" | "info" | "notice" | "warn" | "error" | "crit" | "alert" | "emerg";
 };
 
 export type ServiceSpec = {
@@ -272,4 +300,13 @@ export type Deployment = {
   // refs, and whatever else brings steps of its own. Nothing a plugin carries
   // happens until it is listed here, redkite's own vault included
   plugins?: Plugin[];
+  // How redkite itself behaves, rather than anything it deploys
+  options?: DeploymentOptions;
+};
+
+export type DeploymentOptions = {
+  // A run that fails writes everything it said to
+  // /tmp/<project>/<environment>/crash-<time>/: the run's own log, and one file
+  // per step with its output in full. On unless this says false
+  crashLog?: boolean;
 };

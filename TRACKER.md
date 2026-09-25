@@ -541,3 +541,220 @@ forward lost their reader without losing their place in the type.
 Probed both ways: dropping the check fails the refusal, and inverting it fails
 23, because the example config names its own bastion and every deploy test runs
 that migration.
+
+## Secrets that differ between environments
+
+- [x] `Environment.secrets` and `Environment.files`, keyed by app name. Which
+      item an app reads is usually the thing that differs, and an environment
+      file already holds the rest of what does
+- [x] `withEnvironment(config, name)` folds the selected environment into the
+      apps: its refs after the app's own, so the later key wins, and its files
+      over the app's by path
+- [x] What was folded in leaves the environment, so folding twice is folding
+      once. The CLI folds before it opens a connection or a vault, and the run
+      folds again when it starts, for anyone calling deploy() directly
+- [x] An app name the deployment does not have is refused, naming the apps it
+      does have. An environment file does not import the deployment, so a typo
+      there cannot fail to compile and would otherwise read nothing
+- [x] `plan` folds too, so it refuses the same mistake
+- [x] examples/acme: each environment file names its own items, production lays
+      its own service account over the shared one, and test reads a database
+      of its own
+- [x] examples/actions: `BW_KEY` from a GitHub environment per redkite
+      environment. They still passed password manager credentials, which the
+      default `bitwarden()` has not read since it moved to Secrets Manager
+- [x] README: the environment table and a section on it, the app table no
+      longer says secrets are written into the image, and the vault paragraph
+      describes the token rather than a session
+
+11 tests. Each reverted to check it fails: the environment read before the app,
+the app's files winning, unknown names accepted, a second fold appending again,
+an inline environment ignored, and the run not folding at all.
+
+## Steps that differ between environments
+
+- [x] `Environment.steps`. One at a point the deployment already fills replaces
+      it for that environment, where it stood: the rule redkite's own four
+      follow, one level down
+- [x] One only the environment has runs ahead of the deployment's, the way a
+      plugin's does
+- [x] Two at one point in one environment file are refused when the file is
+      defined. Replacing by point would otherwise keep the second and drop the
+      first without a word
+- [x] One landing on a point a plugin fills is refused, the collision
+      defineDeployment already refuses
+- [x] Folded by `withEnvironment` into `config.steps`, so the run, each step's
+      check and `plan`'s pipeline listing see it with nothing else changed
+- [x] `through` removed from `migrate()`. In a shared config it refused every
+      environment but one, which is what the acme example did to production. In
+      an environment file it would sit beside `host.bastion`, edited with it,
+      guarding nothing
+- [x] examples/acme: the shared migration in the deployment, production's own
+      in its file
+- [x] README: the environment table, a section on it, and the snapshot example,
+      which listed `rdsSnapshot` under `steps` although it is a plugin
+
+8 tests, the `through` refusal gone with the option. Reverted to check each
+fails: environment-only steps running after rather than ahead, no replacement,
+duplicates in an environment accepted, a plugin collision accepted, and
+defineEnvironment accepting duplicates.
+
+Folding twice is guarded twice over: the steps leave the environment, and a
+step already at its point replaces itself. The test for it fails only with both
+removed, and passes with either one taken out alone.
+
+Not done: turning a deployment's step off in one environment. Nothing needs it
+yet, because a verify run never reaches swap and so never migrates.
+
+## A crash leaves its logs behind
+
+- [x] `recording(log)` wraps whichever log the run has, the view or the plain
+      writer, and hands every call on unchanged. Beside it, it keeps everything
+      said, in order, with every step's details and output lines in full. The
+      view keeps a step's last 2000 lines and the alternate screen takes the rest
+- [x] Host commands kept whether or not `--verbose` showed them
+- [x] A run that throws, or a deploy that reverts, writes
+      `/tmp/<project>/<environment>/crash-<time>/`: `run.log` with the header,
+      the whole error chain with every stack, an index of the steps and the log
+      in order, and one numbered file per step, so each app's build is its own
+- [x] A run somebody stopped writes nothing. It is not a crash
+- [x] `/tmp` itself rather than TMPDIR, so the path is where a person is told to
+      look. Directories 700 and files 600, since /tmp is shared and a build can
+      print more than it meant to
+- [x] The project and environment are made safe as path segments, since the
+      environment arrives on the command line
+- [x] `options: { crashLog: false }` on the deployment turns it off
+- [x] A log that cannot be written says so and does not replace the failure
+
+19 tests. Each behaviour reverted to check a test fails: a line not handed on
+to the view, steps trimmed as the view trims them, step output repeated in
+run.log, an unsafe path, the option ignored, files readable by everyone, steps
+not numbered, and host commands dropped. Writing into an existing crash
+directory is refused twice over, by the directory and by each file, and the test
+for it passes with either one removed alone.
+
+Confirmed through the real CLI: a deploy with no BW_KEY failed in the vault
+step, wrote run.log with the full stack and a file for the step, 700 and 600,
+and said where. With crashLog false the same run wrote nothing. Not confirmed
+live: a failing build's output in its step file, which needs a daemon; the tests
+cover it with 5000 lines.
+
+## Cloning is a step of its own
+
+- [x] `Cloning <app>` ahead of each `Building <app>`. The clone used to be the
+      first few details of the build, replaced as they came and never saying
+      which repository it was fetching
+- [x] It says the repository and the branch, tag or commit as it starts, and
+      again with the commit it landed on when it ends, so the row, the summary
+      and a plain log all keep them
+- [x] A repository that cannot be reached, or a ref it does not have, fails the
+      clone step and the build never starts. It has a crash log file of its own
+- [x] `sourceOf()` split out of `build()`, which takes the source the step
+      already checked out. Called without one, as a library caller would, it
+      still fetches for itself
+- [x] An app built from a directory is read rather than cloned, and has no
+      clone step
+
+7 tests. Each reverted to check a test fails: no clone step, the repository not
+said, the commit not said at the end, the environment's branch said for a pinned
+tag, the build fetching a second time, a directory given a clone step, and a
+failed clone left unmarked.
+
+Not run live: a deploy reaches setup, which creates networks and services, before
+anything is cloned, and there is no deployment here to run one against.
+
+## A failed health check says what the containers printed
+
+- [x] `checkAll` answers with the containers that failed rather than a yes or no,
+      because what is written out for each depends on it
+- [x] On a failure, a `Logs of <app>` step for every new container with its last
+      200 lines, both streams, stamped by docker. Every one, not only the one
+      that failed: a backend that never came up is often explained by what
+      another app says it could not reach
+- [x] Read before the revert. The revert renames the new container out of the
+      way and gives the live name back to the release before it, so logs asked
+      for afterwards are the old release's
+- [x] The container that failed its check is marked failed, which puts its last
+      lines on the screen when the run ends. Each is a step, so each has a crash
+      log file
+- [x] Logs that cannot be read are said on their step and the revert still runs
+- [x] `DockerContainer.logs(name, tail)`, and the fake host answers it only while
+      the container exists
+
+6 tests. Each reverted to check a test fails: logs read after the revert, none
+written, every container marked failed, only the failed one read, stderr and
+timestamps dropped, and a failed read thrown instead of reported.
+
+Not run live, for the same reason as the clone step: there is no deployment here
+to fail a health check against.
+
+## Tags, shorter clone lines, and steps for the agent and the health check
+
+- [x] The message about starting an SSH agent is said in the step that opens the
+      connection, on its row once it is open. `requireAgent` still runs before
+      the view, since ssh-add may ask for a passphrase, and answers with whether
+      it started one rather than printing it. A run on this machine has no such
+      step and warns in the view instead; rollback and down print it
+- [x] `tag()` in the core log marks a short label with private-use characters.
+      The view draws it as a blue label with rounded ends, measured before any
+      escape; the summary and the plain log paint it the same way; anything
+      without colour, and every crash file, writes `[GH]`
+- [x] A clone names a GitHub repository as the GH tag and its path, without the
+      .git. A host with no tag is `host:path`, a directory stays a path
+- [x] A branch goes by its name alone, and the step ends `master -> <hash>`. A
+      tag or a commit still says which kind of pin it is
+- [x] Health checks are a `Health check of <app>` step each rather than lines
+      said beside the swap. Every attempt that did not pass is said on it with
+      what came back, including no answer at all, which used to say nothing
+- [x] `HealthDeps` takes the task to report on instead of a log
+
+18 tests. Each change reverted to check a test fails: the .git kept, GH written
+as plain text, a branch still called branch, the commit not written as
+`-> <hash>`, tags never drawn, crash files keeping the marker, the line's colour
+not resumed after a tag, attempts said without which attempt, and no health step.
+
+Not covered by a test: the agent message, since `hostFor` is not exported and
+starting an agent for real runs ssh-add on the machine. The rounded ends are
+assumed to be one column wide, which holds in common monospace fonts but is not
+something a test here can measure.
+
+A first run of those probes restored nothing: zsh does not split an unquoted
+variable into words, so the backups were never taken and the mutations stacked.
+They were reversed one by one, each matched exactly once, and the suite and the
+typecheck came back to what they were before the run. The probes were then run
+again under bash, restoring and comparing byte for byte after each.
+
+## Proxy settings per location, and where nginx logs
+
+- [x] `locations` in `nginx()`, keyed by app name: lines for that app's location
+      alone, after the ones every location gets, so they replace those for that
+      app only. A name that is not one of the apps is refused, naming the ones
+      there are
+- [x] `proxy_pass` in any location line is refused. It is what routes a location
+      to its app, and it was already replaceable without a word
+- [x] `logs: false` turns the access log off and sends errors to /dev/null at
+      emerg, since error_log has no off
+- [x] `logs: {}` states the container's own output, `logs: { directory }` writes
+      `<environment>.access.log` and `<environment>.error.log` into a directory
+      on the deploy host, so two environments on one host can share one.
+      `access: false` turns off only the access log, `errors` sets the level
+- [x] The directory is bind-mounted at /var/log/nginx on the proxy container. It
+      has to be absolute: docker reads anything else as a volume name
+- [x] Logging goes at the top of the server block, so a hand-written `access_log`
+      in `server` still replaces it, and one app's `locations` can quiet its route
+- [x] A deployment that sets none of it renders the config it did before and
+      mounts nothing, so its proxy is not recreated
+- [x] `nginx()` carries both through. It rebuilt the spec field by field and
+      would have dropped them
+
+16 tests. Each reverted to check a test fails: per-app lines never applied, the
+every-location lines winning, an unknown name accepted, proxy_pass accepted,
+logging after the hand-written lines, logs false rendering nothing, files not
+named for the environment, the error level or access false ignored, a relative
+directory accepted, the directory never mounted, and nginx() dropping both.
+
+Checked with nginx 1.30.4: three rendered configs (logging off with per-location
+lines, a directory with the access log off and errors at warn, and the container's
+output with per-location lines) pass `nginx -t`, with the upstream hosts pointed
+at loopback and the log directory at a scratch one. Not checked: a real proxy
+container writing into a bind-mounted host directory.
