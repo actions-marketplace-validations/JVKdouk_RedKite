@@ -1,14 +1,8 @@
 import { assertSteps, type AnyStep } from "./pipeline.js";
 import type { SecretStore } from "./secrets/refs.js";
-
-// What a deployment can be handed that redkite did not write. A plugin adds
-// work to the run, or teaches it to resolve a kind of secret, and nothing it
-// brings happens until a deployment lists it. Redkite's own vault is one of
-// these rather than something wired in behind them.
+import type { Deployment } from "./types.js";
 
 export type OpenContext = {
-  // What the step row says while the store is being opened. Unlocking a vault
-  // is the slowest thing a deploy does before it starts building
   detail: (message: string) => void;
 };
 
@@ -16,17 +10,17 @@ export type OpenContext = {
 export type OpenStore = (context: OpenContext) => Promise<SecretStore>;
 
 export type Plugin = {
-  // Says which one when a deployment registers the same plugin twice, and what
-  // a failure to open a store is reported against
   name: string;
   // Run in the order the deployment lists the plugins, above its own steps
   steps?: AnyStep[];
   // Provider tag to how that store is opened
   stores?: Record<string, OpenStore>;
+  // Shell commands run at the end of an app's build, by app name, for what has
+  // to be in the image itself rather than done to it afterwards
+  builds?: Record<string, string[]>;
 };
 
-// Identity, but the points a plugin claims are checked where it is written
-// rather than where it is registered, so a typo is the plugin's own failure
+// Checks the claimed points here, so a typo fails in the plugin, not the config
 export function definePlugin<const T extends Plugin>(plugin: T): T {
   assertSteps(plugin.steps ?? []);
   return plugin;
@@ -36,8 +30,6 @@ export function pluginSteps(plugins: Plugin[] = []): AnyStep[] {
   return plugins.flatMap((plugin) => plugin.steps ?? []);
 }
 
-// The one that answers for this provider. Two plugins claiming it would be two
-// vaults for one tag, which is a config nobody can read the intent of
 export function storeFor(plugins: Plugin[] = [], provider: string) {
   const claiming = plugins.filter((plugin) => plugin.stores?.[provider]);
 
@@ -47,4 +39,26 @@ export function storeFor(plugins: Plugin[] = [], provider: string) {
   }
 
   return claiming[0]?.stores?.[provider];
+}
+
+// The app's own steps first, so what a plugin adds works on the finished output
+export function withPluginBuilds(config: Deployment): Deployment {
+  const plugins = config.plugins ?? [];
+  const names = new Set(config.apps.map((app) => app.name));
+
+  for (const plugin of plugins) {
+    const unknown = Object.keys(plugin.builds ?? {}).filter((name) => !names.has(name));
+    if (unknown.length === 0) continue;
+
+    throw new Error(`${plugin.name} adds to the build of ${unknown.join(", ")}, which is no app here`);
+  }
+
+  const apps = config.apps.map((app) => {
+    const added = plugins.flatMap((plugin) => plugin.builds?.[app.name] ?? []);
+    if (added.length === 0) return app;
+
+    return { ...app, build: { ...app.build, steps: [...app.build.steps, ...added] } };
+  });
+
+  return { ...config, apps };
 }

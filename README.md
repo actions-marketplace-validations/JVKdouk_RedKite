@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="media/redkite.png" alt="redkite" width="200">
+  <img src="media/redkite.png" alt="redkite" width="600">
 </h1>
 
 <p align="center">
@@ -37,6 +37,7 @@ between deploys.
 - [How a deploy runs](#how-a-deploy-runs)
 - [Design](#design)
 - [Contributing](#contributing)
+- [Security](#security)
 - [License](#license)
 
 ## Quick start
@@ -182,8 +183,10 @@ Selected on the command line and threaded into every derived name.
 | `branch` | The git ref each app is built from |
 | `subnet` | First three octets. Redkite allocates the fourth |
 | `publicPort` | The only port anybody outside ever types |
+| `publicAddress` | The host address `publicPort` and `ports` bind to. Every address when absent |
 | `host.bastion` | `user@address` of the deploy host. Absent means this machine |
 | `extraHosts` | Hostname to address, added to every container beside the derived ones |
+| `dns` | Addresses of the DNS servers the apps, and steps on the deployment's network, ask for outside names. The host's own when absent |
 | `buildOn` | `"host"` by default. `"local"` compiles here and ships the image |
 | `secrets` | App name to the items this environment reads, after the app's own |
 | `files` | App name to container path to item, laid over the app's own files |
@@ -363,13 +366,13 @@ commit it landed on when it ends, so the row keeps them after the step's
 progress has moved on:
 
 ```
-✔ Cloning backend: [GH] acme/backend staging -> 64ae9f1 (2s)
-✔ Building backend: 64ae9f1 (1m12s)
+✔ build (1m14s)
+  ✔ Cloning backend: acme/backend staging -> 64ae9f1 (2s)
+  ✔ Building backend: 64ae9f1 (1m12s)
 ```
 
-A repository on GitHub is named by its path, with a blue `GH` label with rounded
-ends in place of the host; anywhere without colour, a CI log or a crash log, the
-label is written `[GH]`. The `.git` is dropped. A branch goes by its name alone,
+A repository on GitHub is named by its path alone, and one anywhere else by its
+host and path, without the `.git` either way. A branch goes by its name alone,
 and a pin says which kind it is: `tag v1.2.3`, `commit 9f2b4c1`.
 
 A repository that cannot be reached, or a branch it does not have, fails that
@@ -440,14 +443,17 @@ source is on this machine, so the builder is too.
 
 A `git+ssh` entry in a manifest is resolved during the install, inside the
 build, long after the checkout on the host is finished. That needs three things
-the checkout does not, and redkite arranges all of them when this process holds
-an agent: `openssh-client` in the builder, the agent forwarded in as a
-`--mount=type=ssh`, and `GIT_SSH_COMMAND` set to accept a host on first sight.
+the checkout does not, and redkite arranges all of them for a build with
+`ssh: true` when this process holds an agent: `openssh-client` in the builder,
+the agent forwarded in as a `--mount=type=ssh`, and `GIT_SSH_COMMAND` set to
+accept a host on first sight.
 
-A run with no agent asks for none of it, because a mount with nothing behind it
-fails the build outright. Whether it was forwarded is part of what the image is
-tagged by, so an image built without one is never mistaken for an image built
-with one.
+Without `ssh: true` the agent stays out of the build, loaded or not. Every
+package the install and the steps run could use it, and it holds a key to the
+host and your repositories. A run with no agent asks for none of it either,
+because a mount with nothing behind it fails the build outright. Whether it was
+mounted is part of what the image is tagged by, so an image built without one
+is never mistaken for an image built with one.
 
 Nothing else is needed: the same agent that lets the deploy host clone the
 repository is what the build reaches through.
@@ -467,6 +473,21 @@ nodeApp({
   carry: ["/app/.generated"],
   entrypoint: ["node", "/app/index.js"],
 });
+```
+
+`user: "node"` runs the app as that user instead of root. What the runtime
+stage copies in is handed to it, so the app can still write where it runs, as
+Next's cache does. The builder stage stays root, since installs and steps write
+the image. The official node images ship a `node` user.
+
+`buildVariables` names the only variables of the app's secrets the build's
+`.env` holds, each written as the secrets wrote it. The build's tools are other
+people's code, and most builds read a public URL or two, not the database
+password. A name the secrets lack stops the build. Without it the build sees
+every variable. The running app always gets all of them.
+
+```ts
+nextApp({ buildVariables: ["NEXT_PUBLIC_API_URL", "SENTRY_AUTH_TOKEN"], ... });
 ```
 
 The dependency install is not one of the `steps`. The preset copies
@@ -553,6 +574,11 @@ prompt nobody is there to answer is a deploy that hangs rather than one that
 fails. Cloning is separate and always `accept-new`, because the deploy host
 reaches GitHub rather than reaching you.
 
+`forwardAgent: false` keeps your agent on this machine. The host then clones
+with a key of its own, such as a GitHub deploy key that can only read the one
+repository, and never holds a key that opens more. A build with `ssh: true`
+needs the agent on the host, so the two together are refused.
+
 ### The proxy
 
 Apps carry routes and routes need something to resolve them, so redkite derives
@@ -589,34 +615,49 @@ any location: where a location sends a request is its app's route.
 
 #### Logging
 
-Without `logs`, nginx logs the way its image does, to the container's own output.
-`logs` says where instead, or that there is nothing to log:
+Without `logs`, nginx logs the way its image does: the image points its log
+files at the container's output, which is what `docker logs` reads. `logs`
+adds files beside that, drops docker, or turns it all off:
 
 ```ts
 proxy: nginx({
-  logs: { directory: "/var/log/acme", errors: "warn" },
+  logs: { directory: "/var/log/acme", level: "warn" },
 }),
 ```
 
-| `logs` | What nginx writes |
+| `logs` | Where nginx writes |
 | --- | --- |
 | absent | Whatever the image does, which for `nginx:stable` is `docker logs` |
-| `false` | No access log, and errors nowhere: `error_log` has no off, so they go to `/dev/null` at `emerg` |
-| `{}` | Access and errors on the container's output, stated rather than left to the image |
-| `{ directory }` | Files in that directory on the deploy host |
+| `{}` | `docker logs`, stated rather than left to the image |
+| `{ directory }` | Files in that directory on the deploy host, and `docker logs` as well |
+| `{ directory, docker: false }` | The files alone |
+| `false` | Nowhere: no access log, and errors to `/dev/null` at `emerg`, since `error_log` has no off |
 
-`directory` is mounted where nginx writes, and each environment writes files of
-its own into it, `staging.access.log` and `staging.error.log`, so two
-environments on one host can share it. It has to be an absolute path: docker
-reads anything else as the name of a volume. `access: false` turns off only the
-access log. `errors` is how severe something has to be to reach the error log,
-`error` unless it says otherwise.
+`directory` is mounted where nginx writes, and has to be an absolute path:
+docker reads anything else as the name of a volume. Each environment gets files
+of its own in it, `staging.access.log` and `staging.error.log`, so two
+environments on one host can share it. `access` and `error` name the files
+instead, and each has to be a file name in that directory. `access: false`
+turns the access log off everywhere it would have gone. `level` is how severe
+something has to be to reach the error log, `error` unless it says otherwise,
+and applies wherever errors are written.
 
-The logging lines go at the top of the server block, so an `access_log` written
-in `server` still replaces them, and an `access_log off;` in one app's
-`locations` quiets just that route. Changing any of it recreates the proxy
-container on the next deploy, since the mount and the config are what it was
-created from.
+A config that would write nowhere, or somewhere nobody keeps, is refused rather
+than rendered: a file name with no directory, which would sit inside the
+container and be gone when it is recreated; `docker: false` with no directory,
+which is `logs: false` said the long way; and the access and error logs named
+the same file.
+
+nginx writes to every `access_log` and `error_log` a block gives it, so the
+logging lines go at the top of the server block and one written in `server`
+adds a destination beside them. `access_log off;` written there replaces every
+destination at once, and in one app's `locations` it quiets just that route.
+Changing any of it recreates the proxy container on the next deploy, since the
+mount and the config are what it was created from.
+
+The image's own `nginx.conf` writes what happens outside this server block, such
+as startup, to `error.log` under the same path. With a directory mounted that is
+a file in it too, so naming the error log `error.log` puts both in one file.
 
 **A line replaces rather than repeats.** nginx refuses a second
 `proxy_read_timeout` outright instead of letting the later one win, so
@@ -627,6 +668,54 @@ replaces only the Host header and leaves the other three alone.
 The upstreams, the location per route, the failover, `listen` and `proxy_pass`
 stay derived. A `listen` in the server block is refused: the published port maps
 onto the one inside the container, so only one side of that may say it.
+
+#### Without a proxy
+
+A deployment can run no proxy at all, and have each app reached on a port of its
+own on the deploy host:
+
+```ts
+// redkite.config.ts
+export default defineDeployment({
+  project: "acme",
+  proxy: false,
+  apps: [
+    { name: "web", port: 3000, /* no route */ },
+    { name: "api", port: 3001, /* no route */ },
+  ],
+});
+
+// redkite.production.config.ts
+export default defineEnvironment({
+  branch: "main",
+  subnet: "10.20.0",
+  host: { bastion: "deploy@acme.example" },
+  ports: { web: 80, api: 8080 },
+});
+```
+
+`ports` maps an app to the host port published for it, and lives on the
+environment because two environments on one host cannot hold the same port. An
+app with no entry is not published, which suits one that only other apps reach.
+Nothing else about a deploy changes: the same build, the same health check on
+the container itself, the same revert.
+
+**It is not zero downtime.** The proxy is what lets a new container start and
+pass its health check while the old one still serves. A host port is held by one
+container at a time, so without a proxy a published app's old container stops
+just before the new one starts, and the app is down until the new one is up. An
+app with no published port swaps the way it always did. If the new container
+fails its health check, it is stopped and the old one started again, still bound
+to its port.
+
+What does not fit is refused rather than ignored: `ports` on an environment of a
+deployment that runs a proxy, a `publicPort` on one that does not, a port for an
+app the deployment does not have, a number that is not a port, and two apps on
+one port. So are routes: an app needs one while there is a proxy, and may not
+have one when there is not, since nothing would read it.
+
+Turning the proxy off stops and removes the proxy container an earlier deploy
+started, on the next deploy, so it does not go on holding the public port.
 
 ### Services
 
@@ -951,8 +1040,27 @@ twice is refused, and so is a second plugin claiming a provider another already
 resolves.
 
 The ones redkite ships are `bitwarden()`, [`rdsSnapshot()` and
-`digitalOceanSnapshot()`](#snapshotting-a-database-before-a-swap). None of them
-is on unless you say so.
+`digitalOceanSnapshot()`](#snapshotting-a-database-before-a-swap), and
+[`sentry()`](#source-maps-for-sentry). None of them is on unless you say so.
+
+### Source maps for Sentry
+
+```ts
+plugins: [sentry({ org: "acme", apps: { backend: { output: "dist", project: "acme-api" } } })],
+```
+
+Each app it names gets two more build steps after its own: the Sentry CLI is
+installed into the builder, and debug ids are written into every bundle and map
+under `output`. The runtime image copies the output after that, so what ships
+carries the ids. Then, after the build, the maps are uploaded from the builder
+image under the app's release, which is the commit `SENTRY_RELEASE` already
+names.
+
+The upload runs with the app's own secrets, so `SENTRY_AUTH_TOKEN` goes there.
+`org` and `project` can be left out for `SENTRY_ORG` and `SENTRY_PROJECT` from
+the same place. Every deploy uploads, a cached build included, and a verify run
+never does. A failed upload is a warning, since Sentry being down is no reason
+to hold a release; `required: true` stops the deploy before the swap instead.
 
 ### Writing plugins
 
@@ -983,6 +1091,15 @@ export function announce(options: { url: string }): Plugin {
 The input and output types come from the point: a step at `swap:after` is
 handed what the swap answered with, and must answer with the same, which is
 what makes `input.released` typed without annotating anything.
+
+A plugin can also add to an app's build, for what has to be in the image
+rather than done to it afterwards. `builds` maps an app name to shell commands,
+run in the builder after the app's own steps; naming an app the deployment does
+not have stops the run before it starts:
+
+```ts
+definePlugin({ name: "stamp", builds: { backend: ["date > dist/built-at"] } });
+```
 
 A plugin resolving secrets registers a store per provider tag instead. It is
 opened once, and only when a ref actually names that provider:
@@ -1136,17 +1253,23 @@ shuts to a single line carrying what it cost.
 
 ```
 00:04   ✔ setup                                                             4s
-00:13   ✔ build                                                            13s
-01:18 ⠙ ▾ Building web: yarn build  quiet 8s                             1m05s
-        │ #15 [builder 10/10] RUN yarn build
-        │    ▲ Next.js 15.1.6
-        │    Creating an optimized production build ...
-        · verify
+01:18 ⠴ ▸ build                                                          1m14s
+00:06     ✔ Cloning web: acme/web main -> 64ae9f1                           2s
+01:18   ⠴ ▾ Building web  yarn build  quiet 8s                           1m12s
+          │ #15 [builder 10/10] RUN yarn build
+          │    ▲ Next.js 15.1.6
+          │    Creating an optimized production build ...
         · swap
         · cleanup
 
 ↑↓ move · enter open · shift+↑ latest · +/- all · w wrap · q quit
 ```
+
+What a phase does for each app is a step of its own, drawn under the phase:
+cloning and building under `build`, each health check and each container's logs
+under `swap`. A phase whose work is all in its children is as busy as they are,
+so it never says it has gone quiet while one of them is running; the child that
+has stopped talking says so on its own row.
 
 The points under the open step are the ones the run will still walk. A deploy
 knows its whole list before it starts, so how much is left is on screen from the
@@ -1298,7 +1421,7 @@ There is a composite action in this repository. `verify` on a pull request,
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: JVKdouk/redkite@v1
+- uses: JVKdouk/redkite@v0
   with:
     command: deploy
     environment: production
@@ -1355,7 +1478,7 @@ that is what `rollback` looks for:
 
 ```yaml
 - if: cancelled()
-  uses: JVKdouk/redkite@v1
+  uses: JVKdouk/redkite@v0
   with:
     command: rollback
     environment: production
@@ -1420,6 +1543,15 @@ nothing but which of the two the CLI constructs.
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for the layout of the source, how the
 tests are organised, and what to run before opening a pull request.
+
+[CHANGELOG.md](./CHANGELOG.md) is what changed in each release, and which of
+those changes were breaking.
+
+## Security
+
+[SECURITY.md](./SECURITY.md) says where to report a vulnerability, and what
+redkite does with your secrets, your host keys and your crash logs. Report
+privately rather than in an issue.
 
 ## License
 

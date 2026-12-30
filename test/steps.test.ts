@@ -4,9 +4,7 @@ import { describe, it } from "node:test";
 import config from "./deployment.js";
 import { attachment, topologyFor } from "../src/index.js";
 
-// What a step's container is attached to. The deployment network is the only
-// one where a service answers to the alias the apps know it by, and that is
-// what a migration against a database this deployment runs needs
+// The deployment network is where a service answers to its alias
 
 const topology = topologyFor(config, "staging");
 
@@ -42,5 +40,12 @@ describe("the network a step runs on", () => {
         .map(([name, ip]) => `--add-host ${name}:${ip}`)
         .sort(),
     );
+  });
+
+  it("asks the dns servers the environment names, on the deployment network alone", () => {
+    const asking = { ...topology, dns: ["8.8.8.8", "8.8.4.4"] };
+
+    assert.deepEqual(attachment("deployment", asking).slice(-2), ["--dns 8.8.8.8", "--dns 8.8.4.4"]);
+    assert.deepEqual(attachment("host", asking), ["--network host"]);
   });
 });

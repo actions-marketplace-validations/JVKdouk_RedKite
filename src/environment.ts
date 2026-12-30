@@ -2,14 +2,9 @@ import type { Context } from "./pipeline.js";
 import { readEnv } from "./secrets/refs.js";
 import type { AppSpec } from "./types.js";
 
-// What the vault resolved to, handed over as a file rather than baked into an
-// image. Nothing from a vault is in a layer, so this is the only way anything
-// running the app's image sees its environment: the container itself, and the
-// migrations and checks that run in the builder.
+// Vault values reach the app as a file, never baked into an image layer
 
-// Written to the host and handed over as a file, so no value appears in an
-// argument list. Docker reads it when a container is created, and again for
-// each `run --env-file`, so the file goes with the rest of the deploy's scratch
+// Written to the host, so no value appears in an argument list
 export async function envFileFor(app: AppSpec, context: Context) {
   if (!app.secrets) return undefined;
 
@@ -23,13 +18,10 @@ export async function envFlags(app: AppSpec, context: Context) {
   return path ? [`--env-file ${path}`] : [];
 }
 
-// A vault holds dotenv, and docker's env file is not dotenv: a quote is part of
-// the value there, so DATABASE_URL="postgres://..." reaches the process with the
-// quote still on it and every url parser rejects the scheme
+// Docker's env file is not dotenv: a quote there stays part of the value
 export function dockerEnv(contents: string) {
   const lines = Object.entries(parseEnv(contents)).map(([key, value]) => {
-    // The format is one variable per line, so there is no spelling of this that
-    // docker would read back. Better to name the variable than to truncate it
+    // One variable per line, so there is no spelling of this docker reads back
     if (value.includes("\n")) {
       throw new Error(
         `${key} spans more than one line, which a docker env file cannot carry. ` +
@@ -43,14 +35,37 @@ export function dockerEnv(contents: string) {
   return lines.length > 0 ? `${lines.join("\n")}\n` : "";
 }
 
-// Enough of the format to carry a credential: KEY=value, quotes stripped,
-// blank lines and comments skipped. A quoted value may run past the end of its
-// line, because a key or a certificate is written the way it was generated
+type EnvEntry = { key: string; value: string; lines: string[] };
+
+// KEY=value, quotes stripped, blank lines and comments skipped
 export function parseEnv(contents: string) {
-  const values: Record<string, string> = {};
+  return Object.fromEntries(readEntries(contents).map((entry) => [entry.key, entry.value]));
+}
+
+// Only these variables, each written as the file wrote it, so quoting means what it
+// meant there. Every one when absent. A name the file lacks fails the build plainly
+export function pickEnv(contents: string, names: string[] | undefined, app: string) {
+  if (!names) return contents;
+
+  const entries = new Map(readEntries(contents).map((entry) => [entry.key, entry]));
+  const missing = names.filter((name) => !entries.has(name));
+
+  if (missing.length > 0) {
+    throw new Error(
+      `${app} builds with ${missing.join(", ")}, which its secrets do not hold`,
+    );
+  }
+
+  const kept = names.flatMap((name) => entries.get(name)?.lines ?? []);
+  return kept.length > 0 ? `${kept.join("\n")}\n` : "";
+}
+
+function readEntries(contents: string) {
+  const entries: EnvEntry[] = [];
   const lines = contents.split("\n");
 
   for (let at = 0; at < lines.length; at += 1) {
+    const first = at;
     const text = (lines[at] ?? "").trim();
     if (!text || text.startsWith("#")) continue;
 
@@ -60,19 +75,19 @@ export function parseEnv(contents: string) {
     const key = text.slice(0, split).replace(/^export\s+/, "").trim();
     const start = text.slice(split + 1).trim();
     const edge = start[0];
+    const add = (value: string) => entries.push({ key, value, lines: lines.slice(first, at + 1) });
 
     if (edge !== '"' && edge !== "'") {
-      values[key] = start;
+      add(start);
       continue;
     }
 
     if (start.length > 1 && start.endsWith(edge)) {
-      values[key] = start.slice(1, -1);
+      add(start.slice(1, -1));
       continue;
     }
 
-    // The quote never closed on its own line. Take whole lines until one closes
-    // it, so a pem arrives whole rather than as its first line
+    // Take whole lines until the quote closes, so a pem arrives whole
     const held = [start.slice(1)];
 
     while (at + 1 < lines.length) {
@@ -87,8 +102,9 @@ export function parseEnv(contents: string) {
       held.push(next);
     }
 
-    values[key] = held.join("\n");
+    add(held.join("\n"));
   }
 
-  return values;
+  // A key written twice keeps its last value, as it did before
+  return [...new Map(entries.map((entry) => [entry.key, entry])).values()];
 }
